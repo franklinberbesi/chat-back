@@ -9,7 +9,7 @@ export async function logout(data) {
         // Query to get all users
         const [rows, fields] = await db.execute('SELECT id FROM users WHERE id = ?', [data.id])
         if (rows.length > 0) {
-            await db.execute('UPDATE users SET isOnline = 0 WHERE id = ?', [data.id]);
+            await db.execute('UPDATE users SET isOnline = 0, last_connection = NOW() WHERE id = ?', [data.id]);
             return { error: false, message: 'Logout success' }
         } else {
             return { error: true, message: 'User not found' }

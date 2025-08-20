@@ -7,7 +7,7 @@ import { login, logout } from './auth.js';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import jwt from 'jsonwebtoken'
-import { getUsers } from './chat.js';
+import { getUsers, getChats, getChatToUser, getChatFromUser } from './chat.js';
 import connect from './db.js';
 
 const port = config.port;
@@ -64,7 +64,7 @@ io.on('connection', (socket) => {
     console.log(`🚪 Usuario ${userId} se desconecta manualmente`);
 
     const db = await connect();
-    await db.execute('UPDATE users SET isOnline = 0 WHERE id = ?', [userId]);
+    await db.execute('UPDATE users SET isOnline = 0, last_connection = NOW() WHERE id = ?', [userId]);
     db.end();
 
     // Avisar al resto
@@ -84,7 +84,7 @@ io.on('connection', (socket) => {
     console.log(`⚡ Desconexión automática del usuario ${userId}`);
 
     const db = await connect();
-    await db.execute('UPDATE users SET isOnline = 0 WHERE id = ?', [userId]);
+    await db.execute('UPDATE users SET isOnline = 0, last_connection = NOW() WHERE id = ?', [userId]);
     db.end();
 
     // Avisar al resto
@@ -92,24 +92,86 @@ io.on('connection', (socket) => {
   });
 
   /* ----------------------------------------------------------
-  4. Recibir y re-enviar mensaje privado
+4. Crear chat y enviar primer mensaje...
 ---------------------------------------------------------- */
-  socket.on('private message', async ({ from_user_id, to_user_id, message }) => {
-    if (!from_user_id || !to_user_id || !message) return;
+  socket.on('create chat', async ({ from_user_id, to_user_id, message, target }) => {
+    if (!from_user_id || !to_user_id || !message || !target) {
+      socket.emit('chat created error', { message: 'Error al crear el chat, faltan datos...' })
+      return;
+    }
     try {
-      const db = await connect();
+      let sendNotification = false; //bandera para notificación por correo electrónico
 
-      // 1) Guardar mensaje
-      // await db.query(
-      //   `INSERT INTO message (message, from_user_id, to_user_id)
-      //  VALUES (?, ?, ?)`,
-      //   [message, from_user_id, to_user_id]
-      // );
+      let chatId = 0
+      const db = await connect();
+      //verificar si ya existe el chat
+      const [resultSelect] = await db.query(
+        `SELECT id FROM chat WHERE (from_user_id = ? AND to_user_id = ?) OR (from_user_id = ? AND to_user_id = ?)`,
+        [from_user_id, to_user_id, to_user_id, from_user_id]
+      );
+
+      if (resultSelect.length === 0) {
+        //crear el chat
+        if (target === undefined) {
+          socket.emit('chat created error', { message: 'Error al crear el chat...' })
+          return;
+        } //El primer mensaje viene con el target sino no hacemos nada.
+        const query = `INSERT INTO chat (from_user_id, to_user_id, target) VALUES (?, ?, ?)`;
+        const values = [from_user_id, to_user_id, target];
+        const [res] = await db.query(query, values);
+        chatId = res.insertId;
+
+        if (chatId > 0) {
+          //consultar información necesaria para iniciar chat
+          const resDataChat = await getChatToUser(chatId)
+          console.log(resDataChat)
+          if (resDataChat.error === false) {
+            //notificamos que el chat fue creado con exito
+            socket.emit('chat created', resDataChat.data)
+          } else {
+            //TODO: ideal hacer un rollback....
+            await db.query('DELETE FROM chat WHERE id = ?', [chatId]);
+            socket.emit('chat created error', { message: 'Error al crear el chat' })
+            return;
+          }
+        }
+
+        //verificamos si el usuario está online
+        const [resultUser] = await db.query(
+          `SELECT isOnline FROM users WHERE id = ?`,
+          [to_user_id]
+        );
+        if (resultUser[0].isOnline === 0) {
+          sendNotification = true; //para enviar notificación por correo electrónico
+        }
+      } else {
+        sendNotification = false;
+        chatId = resultSelect[0].id //si ya existe obtenemos el id del chat
+        console.log('existe el chat')
+        const resDataChat = await getChatToUser(chatId)
+        console.log(resDataChat)
+        if (resDataChat.error === false) {
+          //notificamos que el chat fue creado con exito
+          socket.emit('chat created', resDataChat.data)
+        } else {
+          //TODO: ideal hacer un rollback....
+          await db.query('DELETE FROM chat WHERE id = ?', [chatId]);
+          socket.emit('chat created error', { message: 'Error al crear el chat' })
+        }
+        return;
+      }
+
+      if (chatId == 0) {
+        console.log('no existe el chat, id vacío')
+        //emitir que el chat existe... 
+        socket.emit('chat created error', { message: 'Error al crear el chat...' })
+        return;
+      }
 
       const [result] = await db.query(
-        `INSERT INTO message (message, from_user_id, to_user_id)
-   VALUES (?, ?, ?)`,
-        [message, from_user_id, to_user_id]
+        `INSERT INTO message (message, chat_id, from_user_id, to_user_id)
+        VALUES (?, ?, ?, ?)`,
+        [message, chatId, from_user_id, to_user_id]
       );
 
       const newId = result.insertId;
@@ -135,6 +197,141 @@ io.on('connection', (socket) => {
       // 3) Emitir solo si está conectado
       if (targetSocket) {
         console.log('encontrado')
+        //enviamos mensaje a la persona
+        targetSocket.emit('private message', newMessage);
+      }
+
+      if (sendNotification) {
+        console.log('enviar notificación por correo electrónico')
+      }
+    } catch (err) {
+      console.error('Error al guardar mensaje:', err);
+    }
+  });
+
+  /* ----------------------------------------------------------
+5. Aceptar chat
+---------------------------------------------------------- */
+  socket.on('accept chat', async ({ from_user_id, to_user_id, chat_id }) => {
+    console.log({ from_user_id, to_user_id, chat_id })
+    if (!from_user_id || !to_user_id || !chat_id) return;
+    try {
+      console.log('ESCUCHANDO ACEPTAR CHAT')
+      let chatId = chat_id;
+      //verificamos si el chat existe
+      const chatFromUser = await getChatFromUser(chatId)
+      const chatToUser = await getChatToUser(chatId)
+
+      console.log('chatFromUser: ', chatFromUser)
+      console.log('chatToUser: ', chatToUser)
+
+      if (chatFromUser.error === true) {
+        socket.emit('chat accepted error', { message: 'Error al aceptar el chat, intente nuevamente...' })
+        return;
+      }
+
+      if (chatToUser.error === true) {
+        socket.emit('chat accepted error', { message: 'Error al aceptar el chat, intente nuevamente....' })
+        return;
+      }
+
+      //actualizar status del chat a ACTIVE
+      const db = await connect();
+      await db.query(
+        `UPDATE chat SET status = ? WHERE id = ?`,
+        ['ACTIVE', chatId]
+      );
+      db.end();
+
+      if (chatFromUser.data.status && chatFromUser.data.status !== 'ACTIVE') {
+        //actualizamos el status del chat
+        chatFromUser.data.status = 'ACTIVE'
+      }
+
+      if (chatToUser.data.status && chatToUser.data.status !== 'ACTIVE') {
+        //actualizamos el status del chat
+        chatToUser.data.status = 'ACTIVE'
+      }
+
+      console.log('para el que acepta el mensaje: ', chatFromUser)
+      socket.emit('chat accepted success', chatFromUser.data)
+
+      // Enviamos notificación al usuario que inició el chat
+      // Buscar socket del destinatario
+      let targetSocket;
+      for (const [, s] of io.sockets.sockets) {
+        if (s.userId === from_user_id) {//verificamos si el sockect del que inicio la conversación existe.
+          targetSocket = s;
+          break;
+        }
+      }
+
+      // 3) Emitir solo si está conectado
+      console.log(chatToUser)
+      if (targetSocket) {
+        console.log('encontrado')
+        console.log('ENVIANDO notificación al usuario que inició el chat')
+        targetSocket.emit('chat accepted notification', chatToUser.data);
+      } else {
+        //TODO: notificar por correo electrónico ....
+        console.log('enviar notificación por correo electrónico')
+      }
+
+    } catch (err) {
+      console.error('Error al guardar mensaje:', err);
+    }
+
+  })
+
+  /* ----------------------------------------------------------
+  6. Recibir y re-enviar mensaje privado
+---------------------------------------------------------- */
+  socket.on('private message', async ({ from_user_id, to_user_id, message, chat_id }) => {
+    if (!from_user_id || !to_user_id || !message || !chat_id) return;
+    try {
+      console.log('ESCUCHANDO MENSAJE PRIVADO')
+      let chatId = chat_id;
+      const db = await connect();
+      //verificar si ya existe el chat
+      const [resultSelect] = await db.query(
+        `SELECT id FROM chat WHERE id = ?`,
+        [chat_id]
+      );
+
+      if (resultSelect.length === 0) {
+        console.log('no existe el chat')
+        return; //no existe el chat con ese id
+      }
+
+      const [result] = await db.query(
+        `INSERT INTO message (message, chat_id, from_user_id, to_user_id)
+        VALUES (?, ?, ?, ?)`,
+        [message, chatId, from_user_id, to_user_id]
+      );
+
+      const newId = result.insertId;
+
+      const [rows] = await db.query(
+        `SELECT * FROM message WHERE id = ?`,
+        [newId]
+      );
+
+      const newMessage = rows[0];
+      db.end();
+
+      // 2) Buscar socket del destinatario
+      let targetSocket;
+      for (const [, s] of io.sockets.sockets) {
+        if (s.userId === to_user_id) {
+          targetSocket = s;
+          break;
+        }
+      }
+
+      // 3) Emitir solo si está conectado
+      if (targetSocket) {
+        console.log('encontrado')
+        console.log('ENVIANDO MENSAJE')
         targetSocket.emit('private message', newMessage);
       }
     } catch (err) {
@@ -180,9 +377,40 @@ app.get('/verify-session', async (req, res) => {
 })
 
 
+app.get('/chats', async (req, res) => {
+  const token = req.cookies.access_token
+  if (!token) {
+    console.log('no token')
+    return res.status(403).send([])
+  }
+
+  try {
+    const dataJWT = jwt.verify(token, config.secretToken)
+    const data = await getChats(dataJWT.id)
+    res.send(data)
+  } catch (error) {
+    console.log(error)
+    return res.status(403).send({ error: true, message: 'Invalid token' })
+  }
+
+})
+
 app.get('/users', async (req, res) => {
-  const data = await getUsers()
-  res.send(data)
+  const token = req.cookies.access_token
+  if (!token) {
+    console.log('no token')
+    return res.status(403).send([])
+  }
+
+  try {
+    const dataJWT = jwt.verify(token, config.secretToken)
+    const data = await getUsers(dataJWT.id)
+    res.send(data)
+  } catch (error) {
+    console.log(error)
+    return res.status(403).send({ error: true, message: 'Invalid token' })
+  }
+
 })
 
 app.post('/logout', async (req, res) => {
