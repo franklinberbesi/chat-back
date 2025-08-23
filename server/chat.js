@@ -48,6 +48,7 @@ export async function getChats(id) {
         db.end();
     }
 }
+
 export async function searchChats(data) {
     const db = await connect();
     try {
@@ -55,7 +56,7 @@ export async function searchChats(data) {
             userId,
             keyword = '',
             target = null,
-            type_filter = 'all', // 'all' o 'unread'
+            type_filter = 'all',
             limit = 20,
             offset = 0
         } = data;
@@ -63,6 +64,9 @@ export async function searchChats(data) {
         // Construir condiciones dinámicamente
         let whereConditions = [];
         let params = [];
+
+        // Los userId deben ir PRIMERO en el orden correcto
+        params.push(userId, userId, userId, userId);
 
         // Filtro por keyword (nombre de usuario)
         if (keyword && keyword.trim()) {
@@ -82,13 +86,18 @@ export async function searchChats(data) {
 
         // Filtro por mensajes no leídos
         if (type_filter === 'unread') {
-            whereConditions.push(`unreadCount > 0`);
+            whereConditions.push(`(
+        SELECT COUNT(*)
+        FROM message
+        WHERE to_user_id = ?
+            AND from_user_id = u.id
+            AND is_read = 0
+        ) > 0`);
+            params.push(userId);
         }
+        // Agregar limit y offset al final
+        params.push(limit, offset);
 
-        // Agregar el userId al final de params (para los subqueries)
-        params.push(userId, userId, userId, userId);
-
-        // Construir la cláusula WHERE
         const whereClause = whereConditions.length > 0
             ? `AND ${whereConditions.join(' AND ')}`
             : '';
@@ -132,10 +141,7 @@ export async function searchChats(data) {
             ORDER BY m.date DESC
             LIMIT ? OFFSET ?`;
 
-        params.push(limit, offset);
-
         const [rows] = await db.query(query, params);
-
         return rows;
     } catch (error) {
         console.error('Error fetching chats:', error);
@@ -145,46 +151,93 @@ export async function searchChats(data) {
     }
 }
 
-// Ejemplo de cómo usar ambas funciones juntas
-export async function getPaginatedChats(req, res) {
+export async function getChatsPagination(data) {
+    const db = await connect();
     try {
-        const userId = req.user.id; // Asumiendo que tienes el userId del token/session
         const {
+            userId,
             keyword = '',
-            target = 'all',
+            target = null,
             type_filter = 'all',
-            page = 1,
             limit = 20
-        } = req.query;
+        } = data;
 
-        const offset = (page - 1) * limit;
+        // Construir condiciones dinámicamente
+        let whereConditions = [];
+        let params = [];
 
-        // Obtener los chats
-        const chats = await searchChats({
-            userId,
-            keyword,
-            target,
-            type_filter,
-            limit: parseInt(limit),
-            offset
-        });
+        // userId debe ir PRIMERO (mismas 4 posiciones que en searchChats)
+        params.push(userId, userId, userId);
 
-        // Obtener información de paginación
-        const pagination = await getChatsPagination({
-            userId,
-            keyword,
-            target,
-            type_filter,
-            limit: parseInt(limit),
-            offset
-        });
+        // Filtros dinámicos después
+        if (keyword && keyword.trim()) {
+            whereConditions.push(`u.user LIKE ?`);
+            params.push(`%${keyword.trim()}%`);
+        }
 
-        res.json({
-            chats,
-            pagination
-        });
+        if (target && target !== 'all') {
+            const targetValue = target === 'destape' ? 'DESTAPE' :
+                target === 'proceso_de_seleccion' ? 'PROCESO_DE_SELECCION' : null;
+            if (targetValue) {
+                whereConditions.push(`c.target = ?`);
+                params.push(targetValue);
+            }
+        }
+
+        if (type_filter === 'unread') {
+            whereConditions.push(`(
+        SELECT COUNT(*)
+        FROM message
+        WHERE to_user_id = ?
+            AND from_user_id = u.id
+            AND is_read = 0
+        ) > 0`);
+            params.push(userId);
+        }
+
+        const whereClause = whereConditions.length > 0
+            ? `AND ${whereConditions.join(' AND ')}`
+            : '';
+
+        const countQuery = `
+            SELECT COUNT(*) as total
+            FROM (
+                SELECT u.id
+                FROM users u
+                JOIN chat c ON (
+                    (c.from_user_id = u.id AND c.to_user_id = ?)
+                    OR (c.to_user_id = u.id AND c.from_user_id = ?)
+                )
+                JOIN message m ON m.chat_id = c.id
+                WHERE u.id != ?
+                    AND m.date = (
+                        SELECT MAX(date)
+                        FROM message
+                        WHERE chat_id = c.id
+                    )
+                    ${whereClause}
+            ) as filtered_chats`;
+
+        const [[countResult]] = await db.query(countQuery, params);
+
+        const total = countResult.total;
+        const totalPages = Math.ceil(total / limit);
+        const hasNext = total > (data.offset || 0) + limit;
+        const hasPrev = (data.offset || 0) > 0;
+
+        return {
+            total,
+            totalPages,
+            hasNext,
+            hasPrev,
+            currentPage: Math.floor((data.offset || 0) / limit) + 1,
+            limit
+        };
     } catch (error) {
-        res.status(500).json({ error: error.message });
+        console.error('Error getting pagination info:', error);
+        throw error;
+    } finally {
+        db.end();
     }
 }
 

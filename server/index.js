@@ -7,7 +7,7 @@ import { login, logout } from './auth.js';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import jwt from 'jsonwebtoken'
-import { getUsers, getChats, getLastMessage, getChatToUser, getChatFromUser } from './chat.js';
+import { getUsers, getChats, searchChats, getChatsPagination, getLastMessage, getChatToUser, getChatFromUser } from './chat.js';
 import connect from './db.js';
 
 const port = config.port;
@@ -546,11 +546,14 @@ app.get('/get_paginated_chats', async (req, res) => {
       offset
     });
 
+   console.log(chats, pagination)
+
     res.json({
       chats,
       pagination
     });
   } catch (error) {
+    console.error(error);
     res.status(500).json({ error: error.message });
   }
 })
