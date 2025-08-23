@@ -7,7 +7,7 @@ import { login, logout } from './auth.js';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import jwt from 'jsonwebtoken'
-import { getUsers, getChats, getChatToUser, getChatFromUser } from './chat.js';
+import { getUsers, getChats, getLastMessage, getChatToUser, getChatFromUser } from './chat.js';
 import connect from './db.js';
 
 const port = config.port;
@@ -213,7 +213,6 @@ io.on('connection', (socket) => {
 5. Aceptar chat
 ---------------------------------------------------------- */
   socket.on('accept chat', async ({ from_user_id, to_user_id, chat_id }) => {
-    console.log({ from_user_id, to_user_id, chat_id })
     if (!from_user_id || !to_user_id || !chat_id) return;
     try {
       console.log('ESCUCHANDO ACEPTAR CHAT')
@@ -221,9 +220,6 @@ io.on('connection', (socket) => {
       //verificamos si el chat existe
       const chatFromUser = await getChatFromUser(chatId)
       const chatToUser = await getChatToUser(chatId)
-
-      console.log('chatFromUser: ', chatFromUser)
-      console.log('chatToUser: ', chatToUser)
 
       if (chatFromUser.error === true) {
         socket.emit('chat accepted error', { message: 'Error al aceptar el chat, intente nuevamente...' })
@@ -338,6 +334,49 @@ io.on('connection', (socket) => {
       console.error('Error al guardar mensaje:', err);
     }
   });
+
+  /* ----------------------------------------------------------
+  7. Actualizar mensajes no vistos a mensajes vistos.
+---------------------------------------------------------- */
+  socket.on('updateMessagesToReaded', async (data) => {
+    try {
+      console.log('ESCUCHANDO ACTUALIZAR MENSAJES NO VISTOS A VISTOS', data)
+      if (!data.chat_id || !data.from_user_id) return;
+      //verificar si existe el chat
+      const db = await connect();
+      const [resultSelect] = await db.query(
+        `SELECT id FROM chat WHERE id = ?`,
+        [data.chat_id]
+      );
+
+      if (resultSelect.length === 0) return;
+      //actualizar mensajes no vistos del emisor a mensajes vistos
+      await db.query(
+        `UPDATE message SET is_read = 1 WHERE chat_id = ? AND from_user_id = ? AND is_read = 0`,
+        [data.chat_id, data.from_user_id]
+      );
+
+      //Avisar al emisor que sus mensajes fueron vistos por el receptor
+      // 1) Buscar socket del destinatario
+      let targetSocket;
+      for (const [, s] of io.sockets.sockets) {
+        if (s.userId === data.from_user_id) {
+          console.log('usuario : ', data.from_user_id)
+          targetSocket = s;
+          break;
+        }
+      }
+
+      // 2) Emitir solo si está conectado
+      if (targetSocket) {
+        console.log('encontrado')
+        targetSocket.emit('messages read by recipient', data.chat_id);
+      }
+      db.end();
+    } catch (err) {
+      console.error('Error al leer mensajes:', err);
+    }
+  })
 });
 
 app.use(logger('dev'));
@@ -434,7 +473,7 @@ app.get('/messages', async (req, res) => {
   }
 
   const query = `
-    SELECT id, message, date, from_user_id, to_user_id
+    SELECT id, message, date, from_user_id, to_user_id, is_read, chat_id
     FROM message
     WHERE ((from_user_id = ? AND to_user_id = ?)
         OR (from_user_id = ? AND to_user_id = ?))
@@ -449,6 +488,72 @@ app.get('/messages', async (req, res) => {
 
   res.json(rows.reverse()); // ASC para mostrar
 });
+
+app.get('/last_message', async (req, res) => {
+  console.log(req.query)
+  const chat_id = Number(req.query.chat_id);
+  const other = Number(req.query.other);
+
+  if (!chat_id || !other) {
+    return res.status(400).json({ error: 'Faltan parámetros' });
+  }
+
+  const data = await getLastMessage(chat_id, other)
+  console.log(data)
+  res.json(data)
+
+});
+
+
+app.get('/get_paginated_chats', async (req, res) => {
+  try {
+    const token = req.cookies.access_token
+    if (!token) {
+      console.log('no token')
+      return res.status(403).send([])
+    }
+
+    const dataJWT = jwt.verify(token, config.secretToken)
+
+    const userId = dataJWT.id
+    const {
+      keyword = '',
+      target = 'all',
+      type_filter = 'all',
+      page = 1,
+      limit = 20
+    } = req.query;
+
+    const offset = (page - 1) * limit;
+
+    // Obtener los chats
+    const chats = await searchChats({
+      userId,
+      keyword,
+      target,
+      type_filter,
+      limit: parseInt(limit),
+      offset
+    });
+
+    // Obtener información de paginación
+    const pagination = await getChatsPagination({
+      userId,
+      keyword,
+      target,
+      type_filter,
+      limit: parseInt(limit),
+      offset
+    });
+
+    res.json({
+      chats,
+      pagination
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+})
 
 server.listen(port, () => {
   console.log(`🚀 Servidor escuchando en el puerto ${port}`);
